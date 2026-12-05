@@ -1,0 +1,193 @@
+# Shared security and test checks for every HomeLab-jay repository.
+# Called from each repo by a tiny caller file (see workflow-templates/org-checks.yml).
+# Free tools only, GitHub-hosted runners only. Language jobs run by file presence.
+name: org-checks
+
+on:
+  workflow_call:
+    inputs:
+      run-tests:
+        description: "Run pytest and cargo test. Set false when test output could print private data."
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+
+jobs:
+  detect:
+    name: Detect languages
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.d.outputs.python }}
+      rust: ${{ steps.d.outputs.rust }}
+      cpp: ${{ steps.d.outputs.cpp }}
+      js: ${{ steps.d.outputs.js }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: d
+        run: |
+          has() { [ -n "$(git ls-files "$@" | head -n 1)" ]; }
+          has '*.py' && echo "python=true" >> "$GITHUB_OUTPUT" || echo "python=false" >> "$GITHUB_OUTPUT"
+          has '*Cargo.toml' && echo "rust=true" >> "$GITHUB_OUTPUT" || echo "rust=false" >> "$GITHUB_OUTPUT"
+          has '*.c' '*.cc' '*.cpp' '*.cxx' '*.h' '*.hpp' && echo "cpp=true" >> "$GITHUB_OUTPUT" || echo "cpp=false" >> "$GITHUB_OUTPUT"
+          has '*.ts' '*.js' '*.mjs' && echo "js=true" >> "$GITHUB_OUTPUT" || echo "js=false" >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+
+  gitleaks:
+    name: gitleaks (secret scan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks (checksum verified)
+        run: |
+          set -euo pipefail
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$tarball" "$base/$tarball"
+          curl -fsSL -o "$RUNNER_TEMP/checksums.txt" "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt"
+          (cd "$RUNNER_TEMP" && grep " $tarball\$" checksums.txt | sha256sum -c -)
+          tar -xzf "$RUNNER_TEMP/$tarball" -C "$RUNNER_TEMP" gitleaks
+      - name: Scan full history (secrets redacted in output)
+        run: '"$RUNNER_TEMP/gitleaks" git --redact --no-banner --exit-code 1 .'
+
+  python:
+    name: Python (ruff, bandit, pip-audit, pytest)
+    needs: detect
+    if: needs.detect.outputs.python == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install tools
+        run: python -m pip install --quiet ruff bandit pip-audit pytest
+      - name: ruff
+        run: ruff check --output-format=github .
+      - name: bandit (medium and higher)
+        if: ${{ !cancelled() }}
+        run: bandit -r . -ll -q -x ./.git,./.venv,./venv,./node_modules
+      - name: pip-audit
+        if: ${{ !cancelled() }}
+        run: |
+          shopt -s nullglob
+          found=0
+          for f in requirements*.txt */requirements*.txt; do
+            found=1
+            echo "pip-audit -r $f"
+            pip-audit -r "$f"
+          done
+          if [ "$found" = 0 ]; then
+            echo "::notice::pip-audit skipped: no requirements*.txt found (dependencies may be declared only in pyproject.toml)"
+          fi
+      - name: pytest (SIL)
+        if: ${{ !cancelled() && inputs.run-tests }}
+        run: |
+          shopt -s nullglob
+          for f in requirements*.txt; do python -m pip install --quiet -r "$f" || echo "::warning::could not install $f"; done
+          if [ -f pyproject.toml ]; then python -m pip install --quiet -e ".[test]" 2>/dev/null || python -m pip install --quiet -e ".[dev]" 2>/dev/null || python -m pip install --quiet -e . || echo "::warning::could not install project from pyproject.toml"; fi
+          set +e
+          python -m pytest -q
+          rc=$?
+          if [ "$rc" = 5 ]; then echo "::warning::TESTS MISSING: pytest collected no tests"; exit 0; fi
+          exit "$rc"
+      - name: pytest skipped
+        if: ${{ !inputs.run-tests }}
+        run: echo "::notice::pytest skipped by caller (run-tests=false)"
+
+  rust:
+    name: Rust (fmt, clippy, test, cargo-audit)
+    needs: detect
+    if: needs.detect.outputs.rust == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup component add rustfmt clippy
+      - name: cargo fmt --check
+        run: cargo fmt --all -- --check
+      - name: cargo clippy -D warnings
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: cargo test (SIL)
+        if: ${{ !cancelled() && inputs.run-tests }}
+        run: cargo test --workspace
+      - uses: taiki-e/install-action@v2
+        if: ${{ !cancelled() }}
+        with:
+          tool: cargo-audit
+      - name: cargo audit
+        if: ${{ !cancelled() }}
+        run: cargo audit
+
+  cpp:
+    name: C/C++ (cppcheck, build, tests)
+    needs: detect
+    if: needs.detect.outputs.cpp == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install cppcheck
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq cppcheck
+      - name: cppcheck
+        run: |
+          # The MISRA addon runs only if the repo ships its own config; this is not a MISRA compliance claim.
+          addon=""
+          if [ -f misra.json ]; then addon="--addon=misra.json"; fi
+          cppcheck --enable=warning,style,performance,portability --inline-suppr --error-exitcode=1 -q $addon .
+      - name: Build and test
+        if: ${{ !cancelled() }}
+        run: |
+          if [ -f CMakeLists.txt ]; then
+            cmake -S . -B build && cmake --build build
+            if [ "${{ inputs.run-tests }}" = "true" ]; then ctest --test-dir build --output-on-failure; fi
+          elif [ -f Makefile ]; then
+            make
+            if [ "${{ inputs.run-tests }}" = "true" ] && make -n test >/dev/null 2>&1; then make test; fi
+          else
+            echo "::warning::no CMakeLists.txt or Makefile: build and tests missing"
+          fi
+
+  codeql:
+    name: CodeQL (public repos only)
+    needs: detect
+    if: github.event.repository.private == false && (needs.detect.outputs.python == 'true' || needs.detect.outputs.js == 'true')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [python, javascript-typescript]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: github/codeql-action/init@v4
+        if: (matrix.language == 'python' && needs.detect.outputs.python == 'true') || (matrix.language == 'javascript-typescript' && needs.detect.outputs.js == 'true')
+        with:
+          languages: ${{ matrix.language }}
+      - uses: github/codeql-action/analyze@v4
+        if: (matrix.language == 'python' && needs.detect.outputs.python == 'true') || (matrix.language == 'javascript-typescript' && needs.detect.outputs.js == 'true')

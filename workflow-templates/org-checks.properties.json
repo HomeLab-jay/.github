@@ -1,0 +1,6 @@
+{
+  "name": "HomeLab-jay org checks",
+  "description": "Shared gitleaks, Python, Rust and C/C++ security and test checks.",
+  "iconName": "octicon shield-check",
+  "categories": ["Python", "Rust", "C++", "Security"]
+}
