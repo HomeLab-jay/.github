@@ -14,12 +14,11 @@ One place for the security and test checks that every HomeLab-jay repo runs.
 | Language (detected) | Jobs |
 | --- | --- |
 | Any | gitleaks over full history, output redacted |
-| Python | ruff, bandit (medium and higher), pip-audit on `requirements*.txt`, pytest |
+| Python | ruff (repo config if present, otherwise bug-focused rules E4,E7,E9,F,B,ASYNC,PLE), bandit (medium and higher), pip-audit on `requirements*.txt`, pytest |
 | Rust | cargo fmt --check, clippy `-D warnings`, cargo test, cargo-audit |
 | C/C++ | cppcheck (MISRA addon only if the repo has `misra.json`; this is not a MISRA compliance claim), build and tests (CMake or Make) |
-| Public repos | CodeQL for Python and JavaScript/TypeScript |
 
-CodeQL and GitHub secret scanning on private repos need paid Advanced Security, so private repos get gitleaks instead.
+CodeQL runs on public repos through GitHub's own default setup (already enabled, so a second CodeQL workflow is rejected by GitHub). CodeQL and GitHub secret scanning on private repos need paid Advanced Security, so private repos get gitleaks instead.
 
 ## Test notes
 

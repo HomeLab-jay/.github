@@ -26,7 +26,6 @@ jobs:
       python: ${{ steps.d.outputs.python }}
       rust: ${{ steps.d.outputs.rust }}
       cpp: ${{ steps.d.outputs.cpp }}
-      js: ${{ steps.d.outputs.js }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -37,7 +36,6 @@ jobs:
           has '*.py' && echo "python=true" >> "$GITHUB_OUTPUT" || echo "python=false" >> "$GITHUB_OUTPUT"
           has '*Cargo.toml' && echo "rust=true" >> "$GITHUB_OUTPUT" || echo "rust=false" >> "$GITHUB_OUTPUT"
           has '*.c' '*.cc' '*.cpp' '*.cxx' '*.h' '*.hpp' && echo "cpp=true" >> "$GITHUB_OUTPUT" || echo "cpp=false" >> "$GITHUB_OUTPUT"
-          has '*.ts' '*.js' '*.mjs' && echo "js=true" >> "$GITHUB_OUTPUT" || echo "js=false" >> "$GITHUB_OUTPUT"
           cat "$GITHUB_OUTPUT"
 
   gitleaks:
@@ -77,7 +75,13 @@ jobs:
       - name: Install tools
         run: python -m pip install --quiet ruff bandit pip-audit pytest
       - name: ruff
-        run: ruff check --output-format=github .
+        run: |
+          # Use the repo's own ruff config if it has one; otherwise a bug-focused rule set (no style rules).
+          if [ -f ruff.toml ] || [ -f .ruff.toml ] || grep -qs '^\[tool\.ruff' pyproject.toml; then
+            ruff check --output-format=github .
+          else
+            ruff check --select E4,E7,E9,F,B,ASYNC,PLE --output-format=github .
+          fi
       - name: bandit (medium and higher)
         if: ${{ !cancelled() }}
         run: bandit -r . -ll -q -x ./.git,./.venv,./venv,./node_modules
@@ -167,27 +171,3 @@ jobs:
           else
             echo "::warning::no CMakeLists.txt or Makefile: build and tests missing"
           fi
-
-  codeql:
-    name: CodeQL (public repos only)
-    needs: detect
-    if: github.event.repository.private == false && (needs.detect.outputs.python == 'true' || needs.detect.outputs.js == 'true')
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: read
-      security-events: write
-    strategy:
-      fail-fast: false
-      matrix:
-        language: [python, javascript-typescript]
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: github/codeql-action/init@v4
-        if: (matrix.language == 'python' && needs.detect.outputs.python == 'true') || (matrix.language == 'javascript-typescript' && needs.detect.outputs.js == 'true')
-        with:
-          languages: ${{ matrix.language }}
-      - uses: github/codeql-action/analyze@v4
-        if: (matrix.language == 'python' && needs.detect.outputs.python == 'true') || (matrix.language == 'javascript-typescript' && needs.detect.outputs.js == 'true')
